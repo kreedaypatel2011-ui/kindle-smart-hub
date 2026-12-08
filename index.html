@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart E-Ink Hub</title>
+  <style>
+    /* Strict high-contrast black & white for zero E-Ink lag/ghosting */
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
+    body { background: #FFFFFF; color: #000000; padding: 16px; }
+    .container { max-width: 800px; margin: 0 auto; }
+    .header { border-bottom: 4px solid #000; padding-bottom: 12px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; }
+    .box { border: 3px solid #000; padding: 14px; margin-bottom: 16px; }
+    h1 { font-size: 28px; }
+    h2 { font-size: 20px; margin-bottom: 10px; text-transform: uppercase; border-bottom: 2px solid #000; padding-bottom: 4px; }
+    button { background: #000; color: #FFF; border: 2px solid #000; padding: 10px 14px; font-size: 16px; font-weight: bold; cursor: pointer; margin: 4px 4px 4px 0; }
+    button.outline { background: #FFF; color: #000; }
+    input { border: 2px solid #000; padding: 10px; font-size: 16px; width: 100%; margin-bottom: 8px; }
+    ul { list-style: none; }
+    li { border-bottom: 1px solid #000; padding: 10px 0; display: flex; justify-content: space-between; align-items: center; font-size: 18px; }
+    .done { text-decoration: line-through; }
+    #photoFrame { display: none; position: fixed; inset: 0; background: #000; z-index: 99; text-align: center; }
+    #photoFrame img { max-width: 100%; max-height: 100%; filter: grayscale(100%) contrast(130%); }
+  </style>
+</head>
+<body>
+  <div class="container" id="mainUI">
+    <div class="header">
+      <div>
+        <h1 id="clock">--:--</h1>
+        <div id="weather">Loading weather...</div>
+      </div>
+      <div>
+        <button class="outline" onclick="toggleMode()">Switch View</button>
+        <button onclick="openPhotoFrame()">Photo Frame</button>
+      </div>
+    </div>
+
+    <!-- iPhone Controls (Hidden on Kindle mode) -->
+    <div class="box" id="iphoneControls">
+      <h2>Add Item (iPhone Sync)</h2>
+      <input id="itemText" placeholder="Task, Reminder, or Alarm label..." />
+      <input id="itemTime" type="time" />
+      <button onclick="addItem('tasks')">+ Task</button>
+      <button onclick="addItem('reminders')">+ Reminder</button>
+      <button onclick="addItem('alarms')">+ Alarm</button>
+      <hr style="margin:12px 0; border:1px solid #000;">
+      <input id="photoUrl" placeholder="Paste Photo URL for Kindle Frame" />
+      <button class="outline" onclick="savePhoto()">Set Frame Photo</button>
+    </div>
+
+    <!-- Today's Tasks & Reminders -->
+    <div class="box">
+      <h2>Today's Tasks & Reminders</h2>
+      <ul id="taskList"></ul>
+    </div>
+
+    <!-- Alarms -->
+    <div class="box">
+      <h2>Alarms (Synced with Alexa)</h2>
+      <ul id="alarmList"></ul>
+    </div>
+
+    <!-- Alexa Music & Custom Shortcuts -->
+    <div class="box">
+      <h2>Alexa Music & Quick Shortcuts</h2>
+      <button onclick="triggerAlexa('PLAY_MUSIC')">Play Music</button>
+      <button class="outline" onclick="triggerAlexa('PAUSE_MUSIC')">Pause</button>
+      <button class="outline" onclick="triggerAlexa('NEXT_TRACK')">Next Track</button>
+      <button onclick="triggerAlexa('MSG_MOM')">Shortcut: Message Mom</button>
+    </div>
+  </div>
+
+  <!-- Idle Digital Photo Frame -->
+  <div id="photoFrame" onclick="closePhotoFrame()">
+    <img id="frameImg" src="" alt="Photo Frame" />
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import { getDatabase, ref, push, onValue, update, remove, set } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+    // PASTE YOUR FIREBASE CONFIG OBJECT BELOW
+    const firebaseConfig = {
+      apiKey: "PASTE_HERE",
+      authDomain: "PASTE_HERE",
+      databaseURL: "PASTE_HERE",
+      projectId: "PASTE_HERE",
+      storageBucket: "PASTE_HERE",
+      messagingSenderId: "PASTE_HERE",
+      appId: "PASTE_HERE"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getDatabase(app);
+
+    // Clock & Weather (Mumbai coordinates)
+    setInterval(() => {
+      document.getElementById("clock").innerText = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }, 1000);
+
+    async function loadWeather() {
+      const res = await fetch("https://api.open-meteo.com/v1/forecast?latitude=19.086&longitude=72.908&current=temperature_2m,relative_humidity_2m&hourly=precipitation_probability&forecast_days=1");
+      const data = await res.json();
+      const temp = data.current.temperature_2m;
+      const hum = data.current.relative_humidity_2m;
+      const rain = data.hourly.precipitation_probability[new Date().getHours()] || 0;
+      document.getElementById("weather").innerText = `${temp}°C | Humidity ${hum}% | Rain ${rain}%`;
+    }
+    loadWeather();
+    setInterval(loadWeather, 600000);
+
+    // Sync Tasks & Reminders
+    window.addItem = (type) => {
+      const text = document.getElementById("itemText").value.trim();
+      const time = document.getElementById("itemTime").value;
+      if (!text) return;
+      push(ref(db, type), { text, time, done: false });
+      document.getElementById("itemText").value = "";
+    };
+
+    onValue(ref(db, "tasks"), (snap) => renderList(snap, "taskList", "tasks"));
+    onValue(ref(db, "alarms"), (snap) => renderList(snap, "alarmList", "alarms"));
+
+    function renderList(snap, elId, path) {
+      const ul = document.getElementById(elId);
+      ul.innerHTML = "";
+      snap.forEach((child) => {
+        const val = child.val();
+        const li = document.createElement("li");
+        li.innerHTML = `<span class="${val.done ? 'done' : ''}">${val.time ? '[' + val.time + '] ' : ''}${val.text}</span>
+          <div>
+            <button class="outline" onclick="toggleDone('${path}','${child.key}',${!val.done})">✓</button>
+            <button class="outline" onclick="delItem('${path}','${child.key}')">✕</button>
+          </div>`;
+        ul.appendChild(li);
+      });
+    }
+
+    window.toggleDone = (path, key, done) => update(ref(db, `${path}/${key}`), { done });
+    window.delItem = (path, key) => remove(ref(db, `${path}/${key}`));
+
+    // Photo Frame
+    window.savePhoto = () => {
+      const url = document.getElementById("photoUrl").value.trim();
+      if (url) set(ref(db, "settings/photo"), url);
+    };
+    onValue(ref(db, "settings/photo"), (snap) => {
+      if (snap.val()) document.getElementById("frameImg").src = snap.val();
+    });
+    window.openPhotoFrame = () => { document.getElementById("photoFrame").style.display = "block"; };
+    window.closePhotoFrame = () => { document.getElementById("photoFrame").style.display = "none"; };
+
+    // Kindle vs iPhone View Toggle
+    let isKindle = location.hash === "#kindle";
+    function applyView() {
+      document.getElementById("iphoneControls").style.display = isKindle ? "none" : "block";
+    }
+    applyView();
+    window.toggleMode = () => { isKindle = !isKindle; applyView(); };
+
+    // Alexa Webhook Trigger (Connects to Voice Monkey in Part 3)
+    window.triggerAlexa = async (action) => {
+      set(ref(db, "lastCommand"), { action, ts: Date.now() });
+      alert("Sent to Alexa: " + action);
+    };
+  </script>
+</body>
+</html>
